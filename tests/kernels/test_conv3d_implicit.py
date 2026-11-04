@@ -263,3 +263,275 @@ def test_conv1d_vs_torch(s, stride, padding):
 
     assert y.shape == y_ref.shape
     assert torch.allclose(y, y_ref, rtol=2e-2, atol=2e-2)
+
+
+_CONV_REF = {1: F.conv1d, 2: F.conv2d, 3: F.conv3d}
+_LAYOUTS = {1: ("NCW", "NWC"), 2: ("NCHW", "NHWC"), 3: ("NCDHW", "NDHWC")}
+
+
+def _to_channels_last(t):
+    return t.permute(0, *range(2, t.dim()), 1).contiguous()
+
+
+def _from_channels_last(t):
+    return t.permute(0, t.dim() - 1, *range(1, t.dim() - 1))
+
+
+# C/groups == 1 runs the direct depthwise kernel instead of the implicit GEMM.
+@_skip_non_cdna4
+@pytest.mark.parametrize(
+    "x_shape,k,kernel_shape,stride,padding,dilation",
+    [
+        ((1, 16, 4811), 16, (12,), 2, 0, 1),
+        ((2, 24, 1603), 24, (12,), 2, 5, 1),
+        ((1, 32, 777), 32, (5,), 1, 4, 2),
+        ((1, 8, 500), 16, (7,), 1, 3, 1),  # channel multiplier 2
+        ((2, 32, 33, 47), 32, (3, 3), 1, 1, 1),
+        ((1, 64, 64, 64), 64, (3, 3), 2, 1, 1),
+        ((1, 48, 30, 30), 48, (7, 7), 1, 3, 1),
+        ((1, 16, 5, 12, 13), 16, (3, 3, 3), 1, 1, 1),
+    ],
+)
+@pytest.mark.parametrize("channels_last", [False, True])
+def test_conv_depthwise_vs_torch(x_shape, k, kernel_shape, stride, padding, dilation, channels_last):
+    torch.manual_seed(9000 + sum(x_shape) + k)
+    rank = len(kernel_shape)
+    c = x_shape[1]
+    x = torch.randn(x_shape, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((k, 1, *kernel_shape), device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn((k,), device="cuda", dtype=torch.float32)
+    layout = _LAYOUTS[rank][int(channels_last)]
+
+    y = conv3d_implicit(
+        _to_channels_last(x) if channels_last else x,
+        weight,
+        bias=bias,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=c,
+        input_layout=layout,
+        output_layout=layout,
+    )
+    y_ref = _CONV_REF[rank](
+        x, weight, bias=bias.to(torch.bfloat16), stride=stride, padding=padding, dilation=dilation, groups=c
+    )
+    torch.cuda.synchronize()
+
+    if channels_last:
+        y = _from_channels_last(y)
+    assert y.shape == y_ref.shape
+    assert torch.allclose(y, y_ref, rtol=2e-2, atol=2e-2)
+
+
+# Stride == filter with a C the gather would pad: one GEMM over the patches.
+@_skip_non_cdna4
+@pytest.mark.parametrize(
+    "x_shape,k,kernel_shape",
+    [
+        ((64, 3, 2, 14, 14), 128, (2, 14, 14)),  # one patch per sample
+        ((1, 3, 112, 112), 256, (14, 14)),
+        ((2, 3, 115, 113), 64, (14, 14)),  # trailing rows that fit no patch
+        ((1, 5, 3, 16, 18), 32, (1, 2, 2)),
+    ],
+)
+@pytest.mark.parametrize("channels_last", [False, True])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_conv_patch_gemm_vs_torch(x_shape, k, kernel_shape, channels_last, has_bias):
+    torch.manual_seed(9500 + sum(x_shape) + k)
+    rank = len(kernel_shape)
+    x = torch.randn(x_shape, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((k, x_shape[1], *kernel_shape), device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn((k,), device="cuda", dtype=torch.bfloat16) if has_bias else None
+    layout = _LAYOUTS[rank][int(channels_last)]
+
+    y = conv3d_implicit(
+        _to_channels_last(x) if channels_last else x,
+        weight,
+        bias=bias,
+        stride=kernel_shape,
+        input_layout=layout,
+        output_layout=layout,
+    )
+    y_ref = _CONV_REF[rank](x, weight, bias=bias, stride=kernel_shape)
+    torch.cuda.synchronize()
+
+    if channels_last:
+        y = _from_channels_last(y)
+    assert y.shape == y_ref.shape
+    assert torch.allclose(y, y_ref, rtol=2e-2, atol=2e-2)
+
+
+# One input channel in 1-D: the windows are a strided view, so one GEMM.
+@_skip_non_cdna4
+@pytest.mark.parametrize(
+    "n,w,k,s,stride,padding",
+    [
+        (2, 8059, 514, 512, 80, 0),
+        (2, 1000, 64, 7, 1, 3),
+        (1, 999, 33, 4, 2, 1),
+    ],
+)
+@pytest.mark.parametrize("channels_last", [False, True])
+def test_conv1d_single_channel_vs_torch(n, w, k, s, stride, padding, channels_last):
+    torch.manual_seed(9700 + w + k)
+    x = torch.randn((n, 1, w), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((k, 1, s), device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn((k,), device="cuda", dtype=torch.float32)
+    layout = "NWC" if channels_last else "NCW"
+
+    y = conv3d_implicit(
+        _to_channels_last(x) if channels_last else x,
+        weight,
+        bias=bias,
+        stride=stride,
+        padding=padding,
+        input_layout=layout,
+        output_layout=layout,
+    )
+    y_ref = F.conv1d(x, weight, bias=bias.to(torch.bfloat16), stride=stride, padding=padding)
+    torch.cuda.synchronize()
+
+    if channels_last:
+        y = _from_channels_last(y)
+    assert y.shape == y_ref.shape
+    assert torch.allclose(y, y_ref, rtol=2e-2, atol=2e-2)
+
+
+# Split-K over tiles that do not divide the problem: the masked tail partials
+# must not land in the workspace, and the reduction must cover a ragged y.
+@_skip_non_cdna4
+@pytest.mark.parametrize(
+    "x_shape,k,kernel_shape,groups,tile,splitk",
+    [
+        ((1, 256, 160), 96, (3,), 1, (64, 64, 2, 2), 4),  # M and N tails
+        ((1, 512, 126, 16), 16, (3, 3), 1, (32, 32, 1, 2), 8),  # N tail only
+        ((1, 128, 37, 29), 48, (3, 3), 2, (64, 64, 2, 2), 2),  # grouped N tail
+        ((2, 64, 37), 21, (3,), 1, (32, 32, 1, 2), 3),  # two samples, y not a multiple of 8
+    ],
+)
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("channels_last", [False, True])
+def test_conv_splitk_tile_tails(x_shape, k, kernel_shape, groups, tile, splitk, has_bias, channels_last):
+    torch.manual_seed(9900 + sum(x_shape) + k)
+    rank = len(kernel_shape)
+    x = torch.randn(x_shape, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((k, x_shape[1] // groups, *kernel_shape), device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn((k,), device="cuda", dtype=torch.float32) if has_bias else None
+    layout = _LAYOUTS[rank][int(channels_last)]
+
+    y = conv3d_implicit(
+        x,
+        weight,
+        bias=bias,
+        padding=1,
+        groups=groups,
+        tile=tile,
+        splitk=splitk,
+        output_layout=layout,
+    )
+    y_ref = _CONV_REF[rank](x, weight, bias=None if bias is None else bias.to(torch.bfloat16), padding=1, groups=groups)
+    torch.cuda.synchronize()
+
+    if channels_last:
+        y = _from_channels_last(y)
+    assert y.shape == y_ref.shape
+    assert torch.allclose(y, y_ref, rtol=2e-2, atol=5e-2)
+
+
+# 1x1 with a bias runs as gemm_a16w16 with the bias fused; the rest stays on torch.matmul.
+@_skip_non_cdna4
+@pytest.mark.parametrize(
+    "x_shape,k",
+    [
+        ((1, 64, 32, 32), 64),  # 64x64 config: the grid is too small for more
+        ((1, 64, 128, 128), 256),  # 128x128 config
+        ((2, 128, 24, 40), 96),  # one GEMM per sample
+        ((1, 128, 128, 256), 512),  # 256x256 half-tile-interleaved config
+        ((1, 128, 4, 16, 18), 256),  # 3-D
+        ((1, 64, 15, 15), 64),  # D*H*W not a multiple of 8: NCHW stays on torch.matmul
+        ((1, 48, 16, 16), 64),  # C not whole K tiles: NCHW pads K, NHWC stays on torch.matmul
+        ((1, 96, 64, 128), 192),  # padded K, 128x128 config
+        ((1, 96, 128, 256), 256),  # padded K, 256x256 half-tile-interleaved config
+        ((2, 16, 4, 8, 16), 16),  # padded K, one GEMM per sample
+    ],
+)
+@pytest.mark.parametrize("channels_last", [False, True])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_conv1x1_vs_torch(x_shape, k, channels_last, has_bias):
+    torch.manual_seed(9990 + sum(x_shape) + k)
+    rank = len(x_shape) - 2
+    x = torch.randn(x_shape, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((k, x_shape[1], *(1,) * rank), device="cuda", dtype=torch.bfloat16) * 0.1
+    bias = torch.randn((k,), device="cuda", dtype=torch.bfloat16) if has_bias else None
+    layout = _LAYOUTS[rank][int(channels_last)]
+
+    y = conv3d_implicit(
+        _to_channels_last(x) if channels_last else x,
+        weight,
+        bias=bias,
+        input_layout=layout,
+        output_layout=layout,
+    )
+    y_ref = _CONV_REF[rank](x, weight, bias=bias)
+    torch.cuda.synchronize()
+
+    if channels_last:
+        y = _from_channels_last(y)
+    assert y.shape == y_ref.shape
+    assert torch.allclose(y, y_ref, rtol=2e-2, atol=2e-2)
+
+
+# Convolutions whose GEMM fills the device run on gemm_a16w16 with the input
+# gathered im2col-style; check both orientations (A for NDHWC out, B for NCDHW).
+@_skip_non_cdna4
+@pytest.mark.parametrize(
+    "x_shape,k,kernel_shape,stride,padding,dilation",
+    [
+        ((1, 64, 128, 128), 512, (3, 3), 1, 1, 1),  # 128x128 config (odd K-tile count)
+        ((1, 128, 256, 256), 256, (3, 3), 1, 1, 1),  # 256x256 half-tile-interleaved config
+        ((1, 128, 256, 256), 512, (3, 3), 2, 1, 1),
+        ((1, 128, 256, 256), 512, (3, 3), 2, 2, 2),
+        ((1, 128, 4, 64, 64), 512, (3, 3, 3), 1, 1, 1),
+    ],
+)
+@pytest.mark.parametrize("channels_last", [False, True])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_conv_im2col_gemm_vs_torch(
+    monkeypatch, x_shape, k, kernel_shape, stride, padding, dilation, channels_last, has_bias
+):
+    import kernels.conv.conv3d_implicit as ci
+
+    calls = []
+    real_gemm = ci.gemm_a16w16
+
+    def spy(*args, **kwargs):
+        calls.append("a" if kwargs.get("im2col_a") else "b" if kwargs.get("im2col_b") else None)
+        return real_gemm(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "gemm_a16w16", spy)
+    torch.manual_seed(9995 + sum(x_shape) + k + stride)
+    rank = len(kernel_shape)
+    x = torch.randn(x_shape, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((k, x_shape[1], *kernel_shape), device="cuda", dtype=torch.bfloat16) * 0.05
+    bias = torch.randn((k,), device="cuda", dtype=torch.bfloat16) if has_bias else None
+    layout = _LAYOUTS[rank][int(channels_last)]
+
+    y = conv3d_implicit(
+        _to_channels_last(x) if channels_last else x,
+        weight,
+        bias=bias,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        input_layout=layout,
+        output_layout=layout,
+    )
+    y_ref = _CONV_REF[rank](x, weight, bias=bias, stride=stride, padding=padding, dilation=dilation)
+    torch.cuda.synchronize()
+
+    assert calls == ["a" if channels_last else "b"]
+    if channels_last:
+        y = _from_channels_last(y)
+    assert y.shape == y_ref.shape
+    assert torch.allclose(y, y_ref, rtol=2e-2, atol=2e-2)

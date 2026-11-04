@@ -909,6 +909,57 @@ def test_gemm_a16w16_host_bias_contiguity_fallback():
     torch.testing.assert_close(out, ref, atol=3e-2, rtol=2e-1)
 
 
+# b_k_zero_fill: B has fewer K rows than A has columns; the rest read as zeros.
+@pytest.mark.parametrize("use_half_tile_interleaved", [False, True])
+@pytest.mark.parametrize("b_rows", [96, 200])
+def test_gemm_a16w16_b_k_zero_fill(use_half_tile_interleaved: bool, b_rows: int):
+    torch.manual_seed(b_rows)
+    dtype = torch.bfloat16
+    m, n, k = 256, 1024, 256
+    a = torch.randn((m, k), dtype=dtype, device="cuda")
+    # Columns of A past B's rows hold garbage: the zero-filled rows must cancel them.
+    b = torch.randn((b_rows, n), dtype=dtype, device="cuda")
+    cfg = {"block_k": 64, "stages": 2, "group_m": 0, "use_half_tile_interleaved": use_half_tile_interleaved}
+    if use_half_tile_interleaved:
+        cfg.update(block_m=256, block_n=256, m_waves=2, n_waves=4)
+    else:
+        cfg.update(block_m=128, block_n=128, m_waves=2, n_waves=2)
+
+    out = gemm_a16w16(a, b, user_kwargs=cfg, layout="nn", b_k_zero_fill=True)
+    ref = torch.mm(a[:, :b_rows].float(), b.float())
+
+    torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=2e-2)
+
+
+# bias_on_m: one bias per output row, the layout a 1x1 conv's NCHW output needs.
+@pytest.mark.parametrize("layout", ["nn", "nt"])
+@pytest.mark.parametrize(
+    "m,n,k,kwargs",
+    [
+        (200, 1000, 192, {"block_m": 128, "block_n": 128, "m_waves": 2, "n_waves": 2}),
+        (
+            576,
+            1024,
+            256,
+            {"block_m": 256, "block_n": 256, "m_waves": 2, "n_waves": 4, "use_half_tile_interleaved": True},
+        ),
+    ],
+)
+def test_gemm_a16w16_bias_on_m(layout: str, m: int, n: int, k: int, kwargs: dict):
+    torch.manual_seed(m + n + k)
+    dtype = torch.bfloat16
+    a = torch.randn((m, k), dtype=dtype, device="cuda")
+    b = empty_layout_matrix(k, n, dtype, is_t=layout[1] == "t")
+    b.normal_()
+    bias = torch.empty((m,), dtype=dtype, device="cuda").uniform_(10, 20)
+    cfg = {"block_k": 64, "stages": 2, "group_m": 0, "use_half_tile_interleaved": False, **kwargs}
+
+    out = gemm_a16w16(a, b, bias=bias, bias_on_m=True, user_kwargs=cfg, layout=layout)
+    ref = torch.mm(a.float(), b.float()) + bias.float()[:, None]
+
+    torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("n", [4096, 4032])
 def test_gemm_a16w16_block_swizzle_boundary_paths(n: int):
     args = _TestArgs(

@@ -196,19 +196,37 @@ class Im2colGather:
         assert self._rows is not None, "bind_block() before taps()"
         plan, cfg = self._plan, self._plan.cfg
         kbase_i = fx.Int64(k_base)
-        cc_base = ckk_base = None
+        cc_base = ckk_base = tap = None
         if const_expr(plan.scalar_k):
-            cc_base = kbase_i % plan.cgp
+            # One channel and one filter tap for the whole tile: decoded once, here.
+            cc_base, ckk_base, tap = self._decode_k(k_base)
             if const_expr(plan.groups > 1):
                 cc_base = self._ch_base + cc_base
-            ckk_base = kbase_i // plan.cgp
         for i in range_constexpr(cfg.ldg_a_count):
-            g_off, valid, sample = self._tap_addr(i, kbase_i, cc_base, ckk_base)
+            g_off, valid, sample = self._tap_addr(i, kbase_i, cc_base, ckk_base, tap)
             yield (
                 i,
                 self._tap_src(sample),
                 valid.select(g_off, fx.Int32(OOB_SENTINEL_ELEM)),
             )
+
+    def _decode_k(self, k):
+        """K index -> (channel, filter tap index, filter tap as (t, h, w)).
+
+        A Python int (no split-K: every tile's K is a constant) folds away. A
+        runtime one is decoded in unsigned 32-bit: K is never negative, and a
+        signed 64-bit floor division by these constants is a long instruction
+        sequence -- per load, it doubled the kernel time of a 2-way split.
+        """
+        plan = self._plan
+        if isinstance(k, int):
+            ckk = k // plan.cgp
+            return k % plan.cgp, ckk, (ckk // plan.kw // plan.kh, ckk // plan.kw % plan.kh, ckk % plan.kw)
+        k_u = fx.Uint32(k)
+        ckk_u = k_u // plan.cgp
+        rest_u = ckk_u // plan.kw
+        tap = (fx.Int64(rest_u // plan.kh), fx.Int64(rest_u % plan.kh), fx.Int64(ckk_u % plan.kw))
+        return fx.Int64(k_u % plan.cgp), fx.Int64(ckk_u), tap
 
     def _rebased(self, off_elems):
         """A descriptor based ``off_elems`` into the input, capped at its reach."""
@@ -287,7 +305,7 @@ class Im2colGather:
             r = low.select(u + ext_i - fx.Int64(pad), r)
         return r, None
 
-    def _tap_addr(self, i, kbase_i, cc_base, ckk_base):
+    def _tap_addr(self, i, kbase_i, cc_base, ckk_base, tap):
         """Vector ``i`` of this K tile: (element offset, valid, sample)."""
         plan, ext = self._plan, self._ext
         dec = self._rows[i]
@@ -296,14 +314,14 @@ class Im2colGather:
         if const_expr(plan.scalar_k):
             cc = cc_base + fx.Int64(local_k)  # cc_base already carries ch_base
         else:
-            cc = k_abs % plan.cgp
+            cc, ckk_base, tap = self._decode_k(k_abs)
             if const_expr(plan.groups > 1):
                 cc = self._ch_base + cc
         k_valid = k_abs < fx.Int64(plan.crs)
 
         if const_expr(plan.temporal_only_fast):
             _, row, row_valid, out_t = dec
-            kt_i = ckk_base if const_expr(plan.scalar_k) else k_abs // plan.cgp
+            kt_i = ckk_base
             temporal_delta = dil(kt_i, plan.dt) - plan.pt
             in_t, m_t = self._pad_coord(out_t + temporal_delta, ext.d, plan.pt)
             valid = gather_valid(row_valid & k_valid, m_t)
@@ -317,11 +335,7 @@ class Im2colGather:
                 g_off = (row + delta * ext.hw_o) * plan.c + cc
             return fx.Int32(g_off), valid, None
 
-        ckk = ckk_base if const_expr(plan.scalar_k) else k_abs // plan.cgp
-        kw_i = ckk % plan.kw
-        ckk2 = ckk // plan.kw
-        kh_i = ckk2 % plan.kh
-        kt_i = ckk2 // plan.kh
+        kt_i, kh_i, kw_i = tap
         _, row_valid, n_or_di, in_t0, in_h0, in_w0 = dec
         in_t, m_t = self._pad_coord(in_t0 + dil(kt_i, plan.dt), ext.d, plan.pt)
         in_h, m_h = self._pad_coord(in_h0 + dil(kh_i, plan.dh), ext.h, plan.ph)

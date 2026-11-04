@@ -16,7 +16,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 
 from .conv3d_gfx950_utils import (
     CONV_COMPILE_HINTS,
-    DEFAULT_TILE,
     LDG_VEC,
     TILES_PER_BARRIER,
     DynShapeArgs,
@@ -75,65 +74,6 @@ class Conv3dImplicitParam:
     dyn_hw: fx.Constexpr[bool]
 
 
-def make_conv3d_implicit_param(
-    n,
-    c,
-    d,
-    h,
-    w,
-    k,
-    kt,
-    kh,
-    kw,
-    st,
-    sh,
-    sw,
-    pt,
-    ph,
-    pw,
-    dt=1,
-    dh=1,
-    dw=1,
-    pad_mode="zeros",
-    has_bias=False,
-    splitk=1,
-    tile=DEFAULT_TILE,
-    wgm=1,
-    groups=1,
-    out_ndhwc=False,
-    dyn_hw=False,
-):
-    """Defaults for ``Conv3dImplicitParam`` (fx.struct has none)."""
-    return Conv3dImplicitParam(
-        n=n,
-        c=c,
-        d=d,
-        h=h,
-        w=w,
-        k=k,
-        kt=kt,
-        kh=kh,
-        kw=kw,
-        st=st,
-        sh=sh,
-        sw=sw,
-        pt=pt,
-        ph=ph,
-        pw=pw,
-        dt=dt,
-        dh=dh,
-        dw=dw,
-        pad_mode=pad_mode,
-        has_bias=has_bias,
-        splitk=splitk,
-        tile=tuple(tile),
-        wgm=wgm,
-        groups=groups,
-        out_ndhwc=out_ndhwc,
-        dyn_hw=dyn_hw,
-    )
-
-
 def _dyn_hw_closure_key(grid, im2col_plan, scatter_plan, unit):
     """The compile-time constants a dyn_hw kernel closes over, booleans included.
 
@@ -159,35 +99,7 @@ def _shape_agnostic_key(grid, im2col_plan, scatter_plan, unit):
 
 def _assert_shape_agnostic(param, cfg, kernel_grid, im2col_plan, scatter_plan, unit):
     """Check dyn_hw plans match a probe one output step larger. Unexpressible probes skip."""
-    st, sh, sw = param.st, param.sh, param.sw
-    probe = make_conv3d_implicit_param(
-        param.n,
-        param.c,
-        param.d + st,
-        param.h + sh,
-        param.w + sw,
-        param.k,
-        param.kt,
-        param.kh,
-        param.kw,
-        st,
-        sh,
-        sw,
-        param.pt,
-        param.ph,
-        param.pw,
-        param.dt,
-        param.dh,
-        param.dw,
-        param.pad_mode,
-        param.has_bias,
-        param.splitk,
-        param.tile,
-        param.wgm,
-        param.groups,
-        param.out_ndhwc,
-        param.dyn_hw,
-    )
+    probe = param.replace(d=param.d + param.st, h=param.h + param.sh, w=param.w + param.sw)
     try:
         probe_geom = make_conv_geometry(probe)
         probe_grid = make_launch_grid(probe, probe_geom, cfg)
@@ -342,6 +254,7 @@ def compile_conv3d_implicit(param: Conv3dImplicitParam):
             n_local=blk.n_local,
             c_row=mma.c_row,
             c_col=mma.c_col,
+            split_idx=blk.split_idx,
         )
 
     if const_expr(param.dyn_hw):
