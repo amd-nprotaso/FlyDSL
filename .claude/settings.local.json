@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//var/home/kernel-projects/convolution_benchmarking/microbench/**)",
+      "Read(//var/home/kernel-projects/convolution_benchmarking/microbench/results/**)"
+    ]
+  }
+}

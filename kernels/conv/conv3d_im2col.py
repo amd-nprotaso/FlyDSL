@@ -26,55 +26,46 @@ PADDING_MODES = ("zeros", "reflect", "replicate", "circular")
 BIG_IN_NR = 0x80000000
 
 
-def _bytes_of(elems):
-    """Element count -> byte count, as a literal where the count is one.
-
-    num_records is a plain integer to the descriptor, so a literal stays an
-    immediate and a runtime extent becomes the scalar it is.
-    """
-    return elems * BF16_BYTES if isinstance(elems, int) else fx.Int32(elems) * BF16_BYTES
-
-
 class Im2colPlan(NamedTuple):
     """Gather compile constants. NamedTuple so FlyDSL keys on the fields."""
 
     # Spatial extents live in ConvExtents, not here (dyn_hw cache key).
-    c: int
-    kh: int
-    kw: int
-    st: int
-    sh: int
-    sw: int
-    pt: int
-    ph: int
-    pw: int
-    dt: int
-    dh: int
-    dw: int
-    pad_mode: str
-    groups: int
+    c: int  # input channels (all groups): innermost NDHWC stride of the input
+    kh: int  # filter height; with kw, splits a filter tap index into (t, h, w). kt is not needed: k_valid bounds it
+    kw: int  # filter width
+    st: int  # stride along T (depth)
+    sh: int  # stride along H
+    sw: int  # stride along W
+    pt: int  # padding along T, subtracted from the output coordinate to get the first input tap
+    ph: int  # padding along H
+    pw: int  # padding along W
+    dt: int  # dilation along T: spacing between filter taps in the input
+    dh: int  # dilation along H
+    dw: int  # dilation along W
+    pad_mode: str  # one of PADDING_MODES: how a tap outside the input is resolved
+    groups: int  # grouped-conv group count; > 1 offsets each channel by the block's group ch_base
 
     # The two parts of ``ConvGeometry`` the gather needs, flattened out. Both
     # follow from C/groups and the filter, never from the resolution, so they
     # stay compile-time while the output extents next to them in the geometry
     # do not; holding the whole struct would drag those along.
-    cgp: int
-    crs: int
+    cgp: int  # channels per group, C // groups: the fastest-varying part of a GEMM K index
+    crs: int  # GEMM K extent, cgp * kt * kh * kw: K indices at or past it are masked off
 
     # The A tile this gather fills. Nested, which a NamedTuple may be: it is
     # a tuple, so its own fields still reach the cache key.
-    cfg: TileConfig
+    cfg: TileConfig  # tile_m / tile_k, block_threads, and ldg_a_count vector loads per thread
 
     # Addressing decisions derived from the above. All booleans, and that is
     # what keeps them here: a boolean in the key costs a constant number of
     # artifacts, while the extent it was derived from would cost one per
     # resolution. The host derives them from the real shape either way.
-    temporal_only_fast: bool
-    scalar_k: bool
-    big_in: bool
-    big_in_n1: bool
-    big_in_nm: bool
-    t_aligned: bool
+    temporal_only_fast: bool  # 1x1 spatial filter, unit stride, no H/W padding: only the T tap moves
+    scalar_k: bool  # cgp % tile_k == 0: channel and filter tap are uniform over a K tile, decoded once
+    big_in: bool  # input has more than 2^31 - 1 elements: no single kernel-wide buffer descriptor
+    big_in_n1: bool  # big_in with N == 1: the descriptor is rebased per block on its tile's input corner
+    big_in_nm: bool  # big_in with N > 1: the descriptor is rebased per tap on that tap's own sample
+    t_aligned: bool  # big_in_n1 and hw_o % tile_m == 0: a tile starts on a T-plane, so H is rebased too
 
 
 def make_im2col_plan(param, geom, cfg):
@@ -177,9 +168,8 @@ class Im2colGather:
         self._rows = None
         # BIG_IN has no kernel-wide descriptor: it rebases per block (n == 1)
         # or per tap's own sample (n > 1), neither of which is known yet.
-        self._x_src = (
-            None if const_expr(plan.big_in) else flat_buffer_view(fx.get_iter(x), ext.x_elems, _bytes_of(ext.x_elems))
-        )
+        x_bytes = ext.x_elems * BF16_BYTES
+        self._x_src = None if const_expr(plan.big_in) else flat_buffer_view(fx.get_iter(x), ext.x_elems, x_bytes)
 
     def bind_block(self, tid, m_offset, ch_base=None):
         """Resolve this block's rows, and its descriptor if it rebases per block."""

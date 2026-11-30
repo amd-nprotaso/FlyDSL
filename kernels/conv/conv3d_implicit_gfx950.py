@@ -74,18 +74,14 @@ class Conv3dImplicitParam:
     dyn_hw: fx.Constexpr[bool]
 
 
-def _dyn_hw_closure_key(grid, im2col_plan, scatter_plan, unit):
-    """The compile-time constants a dyn_hw kernel closes over, booleans included.
+def _shape_agnostic_key(grid, im2col_plan, scatter_plan, unit):
+    """The compile-time constants a dyn_hw kernel closes over, booleans blanked.
 
     ``grid`` as the kernel holds it (x/z/m blanked). Every boolean here, and
     every ``unit`` flag, may follow the resolution and selects a different
-    artifact, so a cache of dyn_hw artifacts must key on this, not ``_shape_agnostic_key``.
+    artifact, so a cache of dyn_hw artifacts must key on them; this key drops
+    them. Integers must not carry D/H/W.
     """
-    return (*grid, *im2col_plan, *scatter_plan, *unit)
-
-
-def _shape_agnostic_key(grid, im2col_plan, scatter_plan, unit):
-    """``_dyn_hw_closure_key`` with booleans blanked. Integers must not carry D/H/W."""
 
     def _blank(value):
         if isinstance(value, bool):
@@ -94,7 +90,7 @@ def _shape_agnostic_key(grid, im2col_plan, scatter_plan, unit):
             return tuple(_blank(v) for v in value)
         return value
 
-    return tuple(_blank(v) for v in _dyn_hw_closure_key(grid, im2col_plan, scatter_plan, unit))
+    return tuple(_blank(v) for v in (*grid, *im2col_plan, *scatter_plan, *unit))
 
 
 def _assert_shape_agnostic(param, cfg, kernel_grid, im2col_plan, scatter_plan, unit):

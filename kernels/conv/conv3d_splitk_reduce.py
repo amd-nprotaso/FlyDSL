@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 
-"""Split-K reduction: sum the fp32 workspace slices, add the bias, write bf16 y.
+"""Second-stage kernel for split-K conv3d: combine the per-split partial sums into y.
 
-Each split of the implicit GEMM writes its partial, already scattered to the
-output layout, into its own slice of a ``(splitk, *y.shape)`` fp32 workspace.
-This kernel is the second half: an elementwise pass over y that adds the
-slices up, so neither a zeroed staging buffer nor atomics are needed, and the
-bias add, the bf16 cast and the layout are done in the same pass.
+When the conv output is small, the implicit-GEMM kernel (``conv3d_implicit_gfx950``)
+has too few output tiles to fill the GPU, so ``conv3d_implicit`` splits its
+reduction axis (C * KT * KH * KW) into ``splitk`` chunks and runs one block per
+chunk. Each split writes its fp32 partial result, already in the final NCDHW or
+NDHWC order, into its own slice of a ``(splitk, *y.shape)`` workspace.
+
+This module provides the follow-up elementwise kernel, launched by
+``conv3d_implicit`` right after the GEMM: for every output element it sums the
+``splitk`` partials, adds the bias, casts to bf16 and stores into y. Because each
+split owns a separate slice, the workspace needs no zeroing and no atomics.
 """
 
 import functools

@@ -45,6 +45,9 @@ from .conv3d_transpose import (
 )
 from .conv_depthwise import compile_conv_depthwise, depthwise_supported
 
+# Read once at import: FLYDSL_CONV3D_AUTOTUNE must be set before this module loads.
+AUTOTUNE_ENABLED = os.environ.get("FLYDSL_CONV3D_AUTOTUNE", "0").lower() in ("1", "true", "yes")
+
 # ---------------------------------------------------------------------------
 # Which cards this op runs on
 # ---------------------------------------------------------------------------
@@ -240,10 +243,6 @@ def _dispatch(exe, *args, stream=None):
     cf(*args, *getattr(exe, "extra_args", ()), _as_stream(stream))
 
 
-def _autotune_enabled():
-    return os.environ.get("FLYDSL_CONV3D_AUTOTUNE", "0").lower() in ("1", "true", "yes")
-
-
 def _ncdhw_to_ndhwc(x, stream):
     """Fast NCDHW->NDHWC via the tiled transpose kernel; falls back to torch."""
     n, c, t, h, w = x.shape
@@ -295,12 +294,6 @@ def _pad_spatial(x, ndhwc, pads, mode="constant"):
     if ndhwc:
         x = x.permute(0, 4, 1, 2, 3)
     return torch.nn.functional.pad(x, pads, mode=mode), False
-
-
-def _big_in(n, c, groups, d, h, w, pt, ph, pw):
-    """Whether the kernel's 64-bit BIG_IN address path would engage for this input."""
-    cp = _pad_channels(c // groups) * groups
-    return n * cp * (d + 2 * pt) * (h + 2 * ph) * (w + 2 * pw) > 0x7FFFFFFF
 
 
 def _evict_weight(key, _ref):
@@ -718,7 +711,11 @@ def _conv3d_impl(
         n, c, d, h, w = _shape_ncdhw(x, in_ndhwc)
 
     inline_pad = padding_mode != "zeros" and bool(pt or ph or pw)
-    if inline_pad and _big_in(n, c, groups, d, h, w, pt, ph, pw):
+    # Whether the kernel's 64-bit BIG_IN address path would engage for this input;
+    # it supports only zero padding, so any other mode is padded on the host first.
+    cp = _pad_channels(c // groups) * groups
+    big_in = n * cp * (d + 2 * pt) * (h + 2 * ph) * (w + 2 * pw) > 0x7FFFFFFF
+    if inline_pad and big_in:
         x, in_ndhwc = _pad_spatial(x, in_ndhwc, (pw, pw, ph, ph, pt, pt), mode=padding_mode)
         n, c, d, h, w = _shape_ncdhw(x, in_ndhwc)
         pt = ph = pw = 0
@@ -771,7 +768,7 @@ def _conv3d_impl(
             tile is None
             and splitk is None
             and wgm is None
-            and not (autotune or (autotune is None and _autotune_enabled()))
+            and not (autotune or (autotune is None and AUTOTUNE_ENABLED))
         )
         if heuristic and groups == 1:
             rows = Im2colRows(n, c, d, h, w, do, ho, wo, kt, kh, kw, st, sh, sw, pt, ph, pw, dt, dh, dw)
@@ -848,7 +845,7 @@ def _conv3d_impl(
     if tile is not None:
         chosen_tile = tuple(tile)
         chosen_wgm = 1 if forced_wgm is None else forced_wgm
-    elif autotune or (autotune is None and _autotune_enabled()):
+    elif autotune or (autotune is None and AUTOTUNE_ENABLED):
         from kernels.conv.conv3d_autotune import BF16_CANDIDATES, WGM_VALUES, autotune_conv3d
 
         candidates = [(t, w) for t in BF16_CANDIDATES for w in WGM_VALUES]
